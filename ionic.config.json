@@ -1,0 +1,7 @@
+{
+  "name": "pouchdb-sqlite-harness",
+  "integrations": {
+    "capacitor": {}
+  },
+  "type": "custom"
+}

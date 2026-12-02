@@ -10,14 +10,17 @@
   "scripts": {
     "start": "vite",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "ionic:build": "vite build",
+    "ionic:serve": "vite --host 0.0.0.0 --port 8100"
   },
   "dependencies": {
     "@capacitor/android": "^9.0.0",
     "@capacitor/camera": "latest",
     "@capacitor/core": "latest",
     "@capacitor/ios": "^9.0.0",
-    "@capacitor/splash-screen": "latest"
+    "@capacitor/splash-screen": "latest",
+    "@ionic/core": "^9.0.14"
   },
   "devDependencies": {
     "@capacitor/cli": "latest",
