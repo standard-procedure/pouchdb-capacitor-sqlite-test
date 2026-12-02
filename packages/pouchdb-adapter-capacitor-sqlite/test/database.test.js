@@ -125,24 +125,101 @@ describe('CapacitorSQLiteDatabase#exec', () => {
     expect(select.rows.map((r) => r.v)).toEqual(sorted);
   });
 
-  describe('batching inserts', () => {
-    // Wraps the plugin connection to count native round trips by method.
-    function countingClass() {
-      const calls = { query: 0, run: 0, executeSet: 0 };
-      const counting = {
-        createConnection: async (...args) => {
-          const conn = await sqlite.createConnection(...args);
-          for (const m of Object.keys(calls)) {
-            const original = conn[m].bind(conn);
-            conn[m] = (...a) => { calls[m] += 1; return original(...a); };
-          }
-          return conn;
-        },
-        sqlite: sqlite.sqlite,
-      };
-      return { Db: createDatabaseClass(counting), calls };
+  // Wraps the plugin connection to count native round trips by method.
+  function countingClass(options) {
+    const calls = { query: 0, run: 0, executeSet: 0 };
+    const counting = {
+      createConnection: async (...args) => {
+        const conn = await sqlite.createConnection(...args);
+        for (const m of Object.keys(calls)) {
+          const original = conn[m].bind(conn);
+          conn[m] = (...a) => { calls[m] += 1; return original(...a); };
+        }
+        return conn;
+      },
+      sqlite: sqlite.sqlite,
+    };
+    return { Db: createDatabaseClass(counting, options), calls };
+  }
+
+  describe('batching selects', () => {
+    async function seeded(options) {
+      const { Db, calls } = countingClass(options);
+      const db = new Db(uniqueName());
+      await exec(db, [
+        { sql: 'CREATE TABLE t (id TEXT PRIMARY KEY, grp TEXT, json TEXT)', args: [] },
+        ...[['a', 'g1'], ['b', 'g1'], ['c', 'g2'], ['\u0000x', 'g3']].map(([id, grp]) => ({
+          sql: 'INSERT INTO t (id, grp, json) VALUES (?, ?, ?)', args: [id, grp, `{"id":"${id}"}`],
+        })),
+      ]);
+      Object.keys(calls).forEach((k) => { calls[k] = 0; });
+      return { db, calls };
     }
 
+    const lookup = (id) => ({ sql: 'SELECT json FROM t WHERE id = ?', args: [id] });
+
+    it('sends consecutive identical SELECTs as one query', async () => {
+      const { db, calls } = await seeded();
+
+      const results = await exec(db, ['a', 'missing', 'c', '\u0000x'].map(lookup));
+
+      expect(calls.query).toBe(1);
+      expect(results.map((r) => [r.error, r.rows])).toEqual([
+        [null, [{ json: '{"id":"a"}' }]],
+        [null, []],
+        [null, [{ json: '{"id":"c"}' }]],
+        [null, [{ json: '{"id":"\u0000x"}' }]],
+      ]);
+    });
+
+    it("keeps each statement's rows separate when they return several", async () => {
+      const { db, calls } = await seeded();
+
+      const results = await exec(db, ['g1', 'g2', 'none'].map((g) => ({
+        sql: 'SELECT id FROM t WHERE grp = ?', args: [g],
+      })));
+
+      expect(calls.query).toBe(1);
+      expect(results.map((r) => r.rows.map((row) => row.id).sort())).toEqual([['a', 'b'], ['c'], []]);
+    });
+
+    it('leaves SELECTs with ORDER BY or LIMIT, and differing SQL, uncombined', async () => {
+      const { db, calls } = await seeded();
+
+      await exec(db, [
+        { sql: 'SELECT id FROM t WHERE grp = ? ORDER BY id', args: ['g1'] },
+        { sql: 'SELECT id FROM t WHERE grp = ? ORDER BY id', args: ['g2'] },
+        { sql: 'SELECT id FROM t WHERE grp = ? LIMIT 1', args: ['g1'] },
+        { sql: 'SELECT id FROM t WHERE grp = ? LIMIT 1', args: ['g2'] },
+        lookup('a'),
+        { sql: 'SELECT grp FROM t WHERE id = ?', args: ['a'] },
+      ]);
+
+      expect(calls.query).toBe(6);
+    });
+
+    it('replays one by one with per-statement errors if the combined query fails', async () => {
+      const { db } = await seeded();
+
+      const results = await exec(db, ['{"a":1}', 'not json', '{"a":3}'].map((j) => ({
+        sql: "SELECT json_extract(?, '$.a') AS a", args: [j],
+      })));
+
+      expect(results[0]).toMatchObject({ error: null, rows: [{ a: 1 }] });
+      expect(results[1].error.message).toMatch(/JSON/i);
+      expect(results[2]).toMatchObject({ error: null, rows: [{ a: 3 }] });
+    });
+
+    it('can be switched off', async () => {
+      const { db, calls } = await seeded({ batchSelects: false });
+
+      await exec(db, ['a', 'b', 'c'].map(lookup));
+
+      expect(calls.query).toBe(3);
+    });
+  });
+
+  describe('batching inserts', () => {
     const insert = (table, ...args) => ({
       sql: `INSERT INTO ${table} (v) VALUES (?)`, args,
     });
@@ -209,6 +286,16 @@ describe('CapacitorSQLiteDatabase#exec', () => {
 
       expect(calls.executeSet).toBe(0);
       expect(results.map((r) => r.rowsAffected)).toEqual([0, 1, 1, 0, 1]);
+    });
+
+    it('can be switched off', async () => {
+      const { Db, calls } = countingClass({ batchInserts: false });
+      const db = new Db(uniqueName());
+      await exec(db, [{ sql: 'CREATE TABLE t (v TEXT)', args: [] }]);
+
+      await exec(db, [insert('t', 'a'), insert('t', 'b'), insert('t', 'c')]);
+
+      expect(calls.executeSet).toBe(0);
     });
 
     it('runs inside an outer BEGIN/ROLLBACK like any other statement', async () => {

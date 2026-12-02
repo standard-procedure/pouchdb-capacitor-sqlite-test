@@ -129,7 +129,59 @@ async function runInsertBatch(db, batch) {
   return results;
 }
 
-export function createDatabaseClass(sqlite) {
+// --- Select batching -------------------------------------------------------
+//
+// websql-core looks each document up before writing it, with the same
+// SELECT and a different id. Consecutive identical SELECTs in one exec()
+// batch are combined into one query:
+//
+//   SELECT 0 AS __i, q.* FROM (<sql>) q UNION ALL SELECT 1 AS __i, q.* …
+//
+// and the rows are handed back to each statement by the __i tag, so the
+// result doesn't depend on the order SQLite returns the UNION ALL parts in.
+// Rows *within* one statement keep SQLite's order, which is only defined by
+// ORDER BY - so statements with ORDER BY (or LIMIT/OFFSET, which depend on
+// order) aren't combined. If the combined query fails, the statements are
+// replayed one at a time, so each gets its own result or error.
+const SELECT_TAG = '__capacitor_sqlite_i';
+// SQLite's default SQLITE_MAX_COMPOUND_SELECT is 500; older builds allow
+// only 999 bound parameters.
+const MAX_SELECTS_PER_QUERY = 200;
+const MAX_ARGS_PER_QUERY = 999;
+const UNCOMBINABLE_SELECT = /\b(ORDER\s+BY|LIMIT|OFFSET|UNION|INTERSECT|EXCEPT)\b|;\s*\S/i;
+
+const combinableSelect = (sql) => isSelect(sql) && !UNCOMBINABLE_SELECT.test(sql);
+
+async function runSelectBatch(db, sql, batch) {
+  const inner = sql.replace(/;\s*$/, '');
+  const results = [];
+  const perQuery = Math.max(1, Math.min(
+    MAX_SELECTS_PER_QUERY,
+    Math.floor(MAX_ARGS_PER_QUERY / Math.max(1, (batch[0].args || []).length)),
+  ));
+  for (let start = 0; start < batch.length; start += perQuery) {
+    const chunk = batch.slice(start, start + perQuery);
+    const combined = chunk
+      .map((_, i) => `SELECT ${i} AS ${SELECT_TAG}, q.* FROM (${inner}) q`)
+      .join(' UNION ALL ');
+    try {
+      const { values } = await db.query(combined, chunk.flatMap((q) => escapeArgs(q.args)));
+      const rowsByStatement = chunk.map(() => []);
+      for (const row of unescapeRows(values || [])) {
+        const { [SELECT_TAG]: i, ...rest } = row;
+        rowsByStatement[i].push(rest);
+      }
+      rowsByStatement.forEach((rows) => results.push(result(null, undefined, 0, rows)));
+    } catch {
+      for (const q of chunk) {
+        results.push(await runOneSafely(db, q.sql, q.args, true));
+      }
+    }
+  }
+  return results;
+}
+
+export function createDatabaseClass(sqlite, { batchInserts = true, batchSelects = true } = {}) {
   // One plugin connection per database name, opened on first use and shared
   // by every instance (the plugin allows only one connection per name).
   const connections = new Map();
@@ -187,9 +239,20 @@ export function createDatabaseClass(sqlite) {
       const results = [];
       let i = 0;
       while (i < queries.length) {
-        // Collect a run of batchable inserts starting here.
+        // A run of identical combinable SELECTs starting here?
+        const { sql } = queries[i];
+        if (batchSelects && combinableSelect(sql)) {
+          let end = i + 1;
+          while (end < queries.length && queries[end].sql === sql) end += 1;
+          if (end - i > 1) {
+            results.push(...await runSelectBatch(db, sql, queries.slice(i, end)));
+            i = end;
+            continue;
+          }
+        }
+        // Or a run of batchable inserts?
         const batch = [];
-        while (!readOnly && i + batch.length < queries.length) {
+        while (batchInserts && !readOnly && i + batch.length < queries.length) {
           const q = queries[i + batch.length];
           const table = insertTable(q.sql);
           if (!table) break;

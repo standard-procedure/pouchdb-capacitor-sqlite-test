@@ -130,3 +130,55 @@ describe('capacitor-sqlite: insert batching', function () {
     sel[0].rows.should.deep.equal([{ n: 0 }]);
   });
 });
+
+// Select batching sends one UNION ALL query to the platform's SQLite build.
+describe('capacitor-sqlite: select batching', function () {
+  var Db = null;
+  var db;
+
+  function exec(queries) {
+    return new Promise(function (resolve, reject) {
+      db.exec(queries, true, function (err, res) { return err ? reject(err) : resolve(res); });
+    });
+  }
+  function write(queries) {
+    return new Promise(function (resolve, reject) {
+      db.exec(queries, false, function (err, res) { return err ? reject(err) : resolve(res); });
+    });
+  }
+  function lookup(id) {
+    return { sql: 'SELECT json FROM t WHERE id = ?', args: [id] };
+  }
+
+  beforeEach(async function () {
+    Db = Db || __createDatabaseClass(__sqlite);
+    db = new Db(testUtils.safeRandomDBName());
+    await write([{ sql: 'CREATE TABLE t (id TEXT PRIMARY KEY, grp TEXT, json TEXT)', args: [] }]
+      .concat([['a', 'g1'], ['b', 'g1'], ['c', 'g2'], ['\u0000x', 'g3']].map(function (r) {
+        return { sql: 'INSERT INTO t (id, grp, json) VALUES (?, ?, ?)', args: [r[0], r[1], 'j:' + r[0]] };
+      })));
+  });
+
+  it('returns each lookup its own rows', async function () {
+    var res = await exec(['a', 'missing', 'c', '\u0000x'].map(lookup));
+    res.map(function (r) { return r.rows; }).should.deep.equal([
+      [{ json: 'j:a' }], [], [{ json: 'j:c' }], [{ json: 'j:\u0000x' }],
+    ]);
+  });
+
+  it('keeps multi-row results apart', async function () {
+    var res = await exec(['g1', 'g2', 'none'].map(function (g) {
+      return { sql: 'SELECT id FROM t WHERE grp = ?', args: [g] };
+    }));
+    res.map(function (r) { return r.rows.map(function (x) { return x.id; }).sort(); })
+      .should.deep.equal([['a', 'b'], ['c'], []]);
+  });
+
+  it('handles more lookups than fit in one combined query', async function () {
+    var ids = [];
+    for (var i = 0; i < 450; i++) { ids.push(i % 3 === 0 ? 'a' : 'nope' + i); }
+    var res = await exec(ids.map(lookup));
+    res.length.should.equal(450);
+    res.forEach(function (r, i) { r.rows.length.should.equal(i % 3 === 0 ? 1 : 0); });
+  });
+});
