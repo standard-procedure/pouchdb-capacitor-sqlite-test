@@ -1,30 +1,52 @@
 #!/usr/bin/env node
 // Runs PouchDB's upstream integration suite against the capacitor-sqlite
-// adapter in headless Chromium, and prints a per-file summary.
+// adapter and prints a per-file summary.
 //
+// In headless Chromium (plugin web build, jeep-sqlite):
 //   npm run test:pouchdb [-- --files=basics,changes] [--grep=pattern] [--headed]
-//                        [--verbose] [--timeout=minutes]
 //                        [--adapter=idb|indexeddb]  (baseline comparison)
+//
+// On a booted iOS simulator / Android emulator (native plugin):
+//   npm run test:pouchdb -- --device=ios|android [--target=<device id>]
+//
+// Common: [--verbose] [--timeout=minutes]
 //
 // Env: COUCH_HOST (default http://admin:harness@localhost:5985), the
 // throwaway CouchDB used by remote/replication tests.
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { build } from 'esbuild';
-import { chromium } from 'playwright';
 import { createServer } from 'vite';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const projectRoot = resolve(here, '../../../..');
 const generated = join(here, '.generated');
+const PORT = 5180;
 
 const args = Object.fromEntries(process.argv.slice(2).map((a) => {
-  const [k, v] = a.replace(/^--/, '').split('=');
-  return [k, v ?? true];
+  const [k, ...v] = a.replace(/^--/, '').split('=');
+  return [k, v.length ? v.join('=') : true];
 }));
+const device = args.device; // 'ios' | 'android' | undefined
+if (device && !['ios', 'android'].includes(device)) {
+  console.error('--device must be ios or android');
+  process.exit(2);
+}
+const expectedAdapter = args.adapter ?? 'capacitor-sqlite';
+const timeoutMinutes = Number(args.timeout ?? (device ? 60 : 30));
+
+// The iOS simulator shares the Mac's network, and on Android we
+// `adb reverse` the ports, so the device reaches Vite and CouchDB on
+// localhost either way.
+const hostName = 'localhost';
 const couchHost = process.env.COUCH_HOST ?? 'http://admin:harness@localhost:5985';
+
+const adb = join(process.env.ANDROID_HOME ?? join(homedir(), 'Library/Android/sdk'),
+  'platform-tools/adb');
 
 // 1. Bundle upstream's CommonJS test utils for the browser (upstream uses
 //    browserify), swapping its internal pouchdb-for-coverage for our shim.
@@ -46,61 +68,118 @@ await build({
   }],
 });
 
-// 2. Serve the project with the app's Vite config, rooted at the project.
+// 2. Serve the project with the app's Vite config, rooted at the project,
+//    plus an endpoint the harness page POSTs progress and results to.
+let finish;
+const finished = new Promise((r) => { finish = r; });
+const resultsEndpoint = {
+  name: 'suite-results',
+  configureServer(server) {
+    server.middlewares.use('/__suite-results', (req, res) => {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        res.end('ok');
+        const data = JSON.parse(body);
+        if (data.progress) {
+          const n = data.passes + data.failures;
+          console.log(`  ${n} run (${data.failures} failed)… ${data.current ?? ''}`.slice(0, 160));
+        } else {
+          finish(data);
+        }
+      });
+    });
+  },
+};
+
 const server = await createServer({
   configFile: join(projectRoot, 'vite.config.ts'),
   root: projectRoot,
   publicDir: join(projectRoot, 'src/public'),
-  server: { port: 5180, strictPort: false },
+  plugins: [resultsEndpoint],
+  // No HMR or file watching: editing code mid-run must not reload the page.
+  server: { port: PORT, strictPort: true, host: device ? true : 'localhost', hmr: false, watch: null },
   logLevel: 'warn',
 });
 await server.listen();
-const { port } = server.httpServer.address();
 
 const query = new URLSearchParams({ couchHost });
 if (args.files) query.set('files', args.files);
 if (args.grep) query.set('grep', args.grep);
-const expectedAdapter = args.adapter ?? 'capacitor-sqlite';
 if (args.adapter) query.set('adapter', args.adapter);
-const url = `http://localhost:${port}/${relative(projectRoot, here)}/index.html?${query}`;
+const url = `http://${hostName}:${PORT}/${relative(projectRoot, here)}/index.html?${query}`;
+const redact = (s) => s.replace(/\/\/[^@/]*@/g, '//***@').replace(/%2F%2F[^%]*%3A[^%]*%40/g, '%2F%2F***%40');
 
-// 3. Run it.
-const browser = await chromium.launch({ headless: !args.headed });
-const page = await browser.newPage();
-page.on('pageerror', (err) => console.error('[pageerror]', err.message));
-page.on('response', (r) => { if (r.status() >= 400 && !r.url().includes(':5985')) console.error('[http]', r.status(), r.url()); });
-if (args.verbose) page.on('console', (m) => console.log(`[console.${m.type()}]`, m.text()));
-
+// 3. Run it, in Chromium or on the device.
 const started = Date.now();
-console.log(`Running ${url.replace(/\/\/[^@]*@/, '//***@')}`);
-await page.goto(url);
+const timedOut = new Promise((r) => setTimeout(() => r(null), timeoutMinutes * 60_000));
+let cleanup = async () => {};
 
-// Overall limit (minutes) so a hung adapter can't stall the run forever.
-const deadline = started + Number(args.timeout ?? 30) * 60_000;
+const cap = (cmd, env = {}) => {
+  const r = spawnSync('npx', ['cap', ...cmd], {
+    cwd: projectRoot, stdio: args.verbose ? 'inherit' : 'pipe',
+    env: { ...process.env, ...env }, encoding: 'utf8',
+  });
+  if (r.status !== 0) throw new Error(`npx cap ${cmd.join(' ')} failed:\n${r.stderr ?? ''}${r.stdout ?? ''}`);
+};
 
-let lastCount = -1;
-let results;
-for (;;) {
-  results = await page.evaluate(() => window.__suiteResults);
-  if (results?.done) break;
-  if (Date.now() > deadline) {
-    console.error(`Timed out after ${args.timeout ?? 30} minutes; partial results follow.`);
-    results = { ...(results ?? { passes: [], failures: [], pending: [] }), timedOut: true };
-    break;
+function bootedTarget() {
+  if (args.target) return args.target;
+  if (device === 'ios') {
+    const { devices } = JSON.parse(execFileSync('xcrun', ['simctl', 'list', 'devices', 'booted', '-j'], { encoding: 'utf8' }));
+    const booted = Object.values(devices).flat().find((d) => d.state === 'Booted');
+    if (!booted) throw new Error('No booted iOS simulator');
+    return booted.udid;
   }
-  const count = results ? results.passes.length + results.failures.length : 0;
-  if (count !== lastCount && count % 100 === 0) {
-    process.stdout.write(`  ${count} tests run…\n`);
-  }
-  lastCount = count;
-  await new Promise((r) => setTimeout(r, 1000));
+  const line = execFileSync(adb, ['devices'], { encoding: 'utf8' })
+    .split('\n').find((l) => /^emulator-\d+\s+device/.test(l));
+  if (!line) throw new Error('No running Android emulator');
+  return line.split(/\s+/)[0];
 }
-const seconds = ((Date.now() - started) / 1000).toFixed(0);
 
-if (!args.headed) await browser.close();
+console.log(`Running ${redact(url)}`);
+if (device) {
+  const target = bootedTarget();
+  if (device === 'android') {
+    for (const port of [PORT, new URL(couchHost).port || '5984']) {
+      execFileSync(adb, ['-s', target, 'reverse', `tcp:${port}`, `tcp:${port}`]);
+    }
+  }
+  console.log(`Installing on ${device} ${target} with server.url pointing at the harness…`);
+  cap(['copy', device], { CAP_SERVER_URL: url });
+  cap(['run', device, '--no-sync', '--target', target]);
+
+  // Put the app back to its bundled web assets afterwards.
+  cleanup = async () => {
+    console.log(`Restoring the app on ${target}…`);
+    cap(['copy', device]);
+    cap(['run', device, '--no-sync', '--target', target]);
+  };
+} else {
+  const { chromium } = await import('playwright');
+  const browser = await chromium.launch({ headless: !args.headed });
+  const page = await browser.newPage();
+  page.on('pageerror', (err) => console.error('[pageerror]', err.message));
+  page.on('response', (r) => {
+    if (r.status() >= 400 && !r.url().includes(':5985')) console.error('[http]', r.status(), r.url());
+  });
+  if (args.verbose) page.on('console', (m) => console.log(`[console.${m.type()}]`, m.text()));
+  await page.goto(url);
+  cleanup = async () => { if (!args.headed) await browser.close(); };
+}
+
+let results = await Promise.race([finished, timedOut]);
+const seconds = ((Date.now() - started) / 1000).toFixed(0);
+await cleanup();
 await server.close();
 
-writeFileSync(join(generated, 'report.json'), JSON.stringify(results, null, 2));
+if (!results) {
+  console.error(`Timed out after ${timeoutMinutes} minutes with no final results.`);
+  process.exit(1);
+}
+
+const reportName = `report-${device ?? args.adapter ?? 'chromium'}.json`;
+writeFileSync(join(generated, reportName), JSON.stringify(results, null, 2));
 
 if (results.fatal) {
   console.error('Harness failed to start:\n', results.fatal);
@@ -111,7 +190,7 @@ if (results.localAdapter !== expectedAdapter) {
   console.error(`Local databases used the "${results.localAdapter}" adapter, not ${expectedAdapter}.`);
   process.exit(2);
 }
-console.log(`Local adapter: ${results.localAdapter}`);
+console.log(`Platform: ${results.platform}; local adapter: ${results.localAdapter}`);
 
 // 4. Summarise per upstream file (top-level describe title).
 const byFile = new Map();
@@ -130,7 +209,7 @@ for (const [file, c] of byFile) {
 }
 const total = (k) => results[k].length;
 console.log(`\n${total('passes')} passed, ${total('failures')} failed, ${total('pending')} pending in ${seconds}s`);
-console.log(`Full report: ${relative(projectRoot, join(generated, 'report.json'))}`);
+console.log(`Full report: ${relative(projectRoot, join(generated, reportName))}`);
 
 // Failures that also happen on PouchDB's own adapters are listed (with
 // reasons) in known-failures.json and don't fail the run.
@@ -147,4 +226,4 @@ if (unexpected.length) {
   console.log(`\nUnexpected failures: ${unexpected.length}`);
   for (const f of unexpected) console.log(`  ✗ ${f.title}\n      ${f.error}`);
 }
-process.exit(unexpected.length || results.timedOut ? 1 : 0);
+process.exit(unexpected.length ? 1 : 0);

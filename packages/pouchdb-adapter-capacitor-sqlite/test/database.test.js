@@ -95,6 +95,36 @@ describe('CapacitorSQLiteDatabase#exec', () => {
     expect(select.rows).toEqual([{ v: 'kept' }]);
   });
 
+  // The iOS plugin truncates bound strings at the first NUL, so the class
+  // escapes \u0000-\u0002 in args and unescapes them in results.
+  it('round-trips strings containing NUL and other low control chars', async () => {
+    const db = new CapacitorSQLiteDatabase(uniqueName());
+    const values = ['\u0000', '\u0000foo\u0000bar', '\u0001\u0002x', 'plain'];
+    await exec(db, [{ sql: 'CREATE TABLE t (v TEXT)', args: [] }]);
+
+    await exec(db, values.map((v) => ({ sql: 'INSERT INTO t VALUES (?)', args: [v] })));
+    const [select] = await exec(db, [{ sql: 'SELECT v FROM t ORDER BY rowid', args: [] }]);
+    const [lookup] = await exec(db, [
+      { sql: 'SELECT v FROM t WHERE v = ?', args: ['\u0000foo\u0000bar'] },
+    ]);
+
+    expect(select.rows.map((r) => r.v)).toEqual(values);
+    expect(lookup.rows).toEqual([{ v: '\u0000foo\u0000bar' }]);
+  });
+
+  it('keeps escaped strings in their original sort order', async () => {
+    const db = new CapacitorSQLiteDatabase(uniqueName());
+    const sorted = ['\u0000', '\u0000a', '\u0001', '\u0001a', '\u0002', 'a'];
+    await exec(db, [{ sql: 'CREATE TABLE t (v TEXT)', args: [] }]);
+
+    await exec(db, [...sorted].reverse().map((v) => ({
+      sql: 'INSERT INTO t VALUES (?)', args: [v],
+    })));
+    const [select] = await exec(db, [{ sql: 'SELECT v FROM t ORDER BY v', args: [] }]);
+
+    expect(select.rows.map((r) => r.v)).toEqual(sorted);
+  });
+
   it('shares one plugin connection between instances with the same name', async () => {
     const name = uniqueName();
     const a = new CapacitorSQLiteDatabase(name);

@@ -6,14 +6,19 @@
 //   files=basics,bulk_docs   upstream test.<name>.js files to load
 //   adapter=indexeddb        run against another local adapter (baseline);
 //                            default capacitor-sqlite
+import { Capacitor } from '@capacitor/core';
+import { SplashScreen } from '@capacitor/splash-screen';
+import { CapacitorSQLite, SQLiteConnection } from '@capacitor-community/sqlite';
 import PouchDB from 'pouchdb-browser';
 import IndexedDBAdapter from 'pouchdb-adapter-indexeddb';
 
 import '../setup.js'; // registers <jeep-sqlite> and initialises the web store
 import CapacitorSQLiteAdapter, { ADAPTER_NAME } from '../../src/index.js';
 
+// `capacitor_sqlite` is our own suite (../own/); the rest are upstream's.
+const OWN_FILES = ['capacitor_sqlite'];
 export const DEFAULT_FILES = [
-  'basics', 'bulk_docs', 'all_docs', 'changes', 'attachments',
+  'capacitor_sqlite', 'basics', 'bulk_docs', 'all_docs', 'changes', 'attachments',
   'conflicts', 'replication', 'local_docs',
 ];
 
@@ -25,7 +30,9 @@ const adapter = params.get('adapter') ?? ADAPTER_NAME;
 const scripts = [
   'test.setup_global_hooks.js',
   'test.aa.setup.js',
-  ...files.map((f) => `test.${f}.js`),
+  ...files.map((f) => (OWN_FILES.includes(f)
+    ? `../../own/test.${f}.js`
+    : `test.${f}.js`)),
 ];
 
 const loadScript = (src) => new Promise((resolve, reject) => {
@@ -36,9 +43,28 @@ const loadScript = (src) => new Promise((resolve, reject) => {
   document.body.append(el);
 });
 
-// Results collected for the Node runner (run.mjs).
-const results = { passes: [], failures: [], pending: [], done: false };
+// Results collected for the Node runner (run.mjs). In a desktop browser it
+// reads window.__suiteResults; on a device the page POSTs them back to the
+// dev server instead.
+const results = {
+  platform: Capacitor.getPlatform(),
+  userAgent: navigator.userAgent,
+  passes: [], failures: [], pending: [], done: false,
+};
 window.__suiteResults = results;
+
+const report = (body) => fetch('/__suite-results', {
+  method: 'POST',
+  headers: { 'content-type': 'application/json' },
+  body: JSON.stringify(body),
+}).catch(() => {});
+const progress = () => report({
+  progress: true,
+  passes: results.passes.length,
+  failures: results.failures.length,
+  pending: results.pending.length,
+  current: results.current,
+});
 
 const describeTest = (test, err) => ({
   file: test.file,
@@ -48,7 +74,11 @@ const describeTest = (test, err) => ({
 });
 
 async function main() {
+  if (Capacitor.isNativePlatform()) await SplashScreen.hide();
   PouchDB.plugin(CapacitorSQLiteAdapter);
+  // For our own tests that talk to the plugin directly.
+  window.__sqlite = new SQLiteConnection(CapacitorSQLite);
+  window.__sqlitePlugin = CapacitorSQLite;
   PouchDB.plugin(IndexedDBAdapter); // `idb` is built into pouchdb-browser
 
   // utils-bundle.js is upstream's tests/integration/utils.js, built by
@@ -78,15 +108,26 @@ async function main() {
   runner.on('suite', (suite) => {
     if (suite.parent?.root) currentFile = suite.title;
   });
-  runner.on('test', (test) => { test.file = currentFile; });
+  runner.on('test', (test) => {
+    test.file = currentFile;
+    results.current = test.fullTitle();
+  });
   runner.on('pass', (test) => results.passes.push(describeTest(test)));
   runner.on('fail', (test, err) => results.failures.push(describeTest(test, err)));
   runner.on('pending', (test) => results.pending.push(describeTest(test)));
-  runner.on('end', () => { results.done = true; });
+  runner.on('test end', () => {
+    const n = results.passes.length + results.failures.length;
+    if (n % 25 === 0) progress();
+  });
+  runner.on('end', () => {
+    results.done = true;
+    report(results);
+  });
 }
 
 main().catch((err) => {
   results.fatal = err.stack ?? String(err);
   results.done = true;
+  report(results);
   throw err;
 });
