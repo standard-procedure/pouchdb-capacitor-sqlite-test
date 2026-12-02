@@ -1,0 +1,19 @@
+{
+  "name": "pouchdb-adapter-capacitor-sqlite",
+  "version": "0.0.0",
+  "private": true,
+  "description": "PouchDB adapter that stores data with @capacitor-community/sqlite (experimental, C8O-1882).",
+  "type": "module",
+  "main": "./src/index.js",
+  "license": "Apache-2.0",
+  "peerDependencies": {
+    "@capacitor-community/sqlite": "^8.1.1",
+    "@neighbourhoodie/websql": "^2.0.4",
+    "pouchdb-adapter-utils": "9.0.0",
+    "pouchdb-binary-utils": "9.0.0",
+    "pouchdb-errors": "9.0.0",
+    "pouchdb-json": "9.0.0",
+    "pouchdb-merge": "9.0.0",
+    "pouchdb-utils": "9.0.0"
+  }
+}

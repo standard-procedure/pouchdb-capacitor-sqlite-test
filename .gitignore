@@ -25,3 +25,6 @@ coverage/
 
 # Copied from node_modules at build time (see vite.config.ts)
 src/public/assets/sql-wasm.wasm
+
+# Vitest browser-mode failure screenshots
+.vitest/

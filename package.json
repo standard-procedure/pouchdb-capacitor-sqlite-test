@@ -12,7 +12,9 @@
     "build": "vite build",
     "preview": "vite preview",
     "ionic:build": "vite build",
-    "ionic:serve": "vite --host 0.0.0.0 --port 8100"
+    "ionic:serve": "vite --host 0.0.0.0 --port 8100",
+    "test": "vitest run",
+    "test:watch": "vitest"
   },
   "dependencies": {
     "@capacitor-community/sqlite": "^8.1.1",
@@ -32,11 +34,15 @@
     "pouchdb-errors": "9.0.0",
     "pouchdb-json": "9.0.0",
     "pouchdb-merge": "9.0.0",
-    "pouchdb-utils": "9.0.0"
+    "pouchdb-utils": "9.0.0",
+    "sql.js": "1.11.0"
   },
   "devDependencies": {
     "@capacitor/cli": "latest",
-    "vite": "^7.3.1"
+    "@vitest/browser-playwright": "^5.1.2",
+    "playwright": "^1.65.2",
+    "vite": "^7.3.1",
+    "vitest": "^5.1.2"
   },
   "author": "",
   "license": "ISC"
