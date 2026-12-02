@@ -1,0 +1,21 @@
+.idea/
+node_modules/
+.vscode/
+*.map
+.DS_Store
+.sourcemaps
+dist/
+
+# Logs
+npm-debug.log*
+*.log
+
+# Local env / secrets
+.env
+.env.*
+
+# Test output
+coverage/
+
+# Claude Code local settings
+.claude/settings.local.json

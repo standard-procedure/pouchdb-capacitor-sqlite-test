@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">PouchDB Sqlite Harness</string>
+    <string name="title_activity_main">PouchDB Sqlite Harness</string>
+    <string name="package_name">com.c8online.experimental.pouchdbsqlite</string>
+    <string name="custom_url_scheme">com.c8online.experimental.pouchdbsqlite</string>
+</resources>
