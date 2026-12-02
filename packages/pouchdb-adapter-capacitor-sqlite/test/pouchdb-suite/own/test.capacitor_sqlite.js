@@ -83,3 +83,50 @@ describe('capacitor-sqlite: document ids', function () {
     (await db.get('\u0000foo'))._id.should.equal('\u0000foo');
   });
 });
+
+// Insert batching goes through the plugin's executeSet + SAVEPOINT, whose
+// error handling is native code; check it on each platform.
+describe('capacitor-sqlite: insert batching', function () {
+  var Db = null;
+  var db;
+
+  function exec(queries, readOnly) {
+    return new Promise(function (resolve, reject) {
+      db.exec(queries, !!readOnly, function (err, res) { return err ? reject(err) : resolve(res); });
+    });
+  }
+  function insert(table, v) {
+    return { sql: 'INSERT INTO ' + table + ' (v) VALUES (?)', args: [v] };
+  }
+
+  beforeEach(function () {
+    Db = Db || __createDatabaseClass(__sqlite);
+    db = new Db(testUtils.safeRandomDBName());
+  });
+
+  it('returns per-table insertIds for a batch spanning tables', async function () {
+    await exec([
+      { sql: 'CREATE TABLE a (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)', args: [] },
+      { sql: 'CREATE TABLE b (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)', args: [] },
+      insert('b', 'seed'),
+    ]);
+    var res = await exec([insert('a', 'a1'), insert('a', 'a2'), insert('b', 'b1'), insert('b', 'b2')]);
+    res.map(function (r) { return [r.error, r.insertId, r.rowsAffected]; })
+      .should.deep.equal([[null, 1, 1], [null, 2, 1], [null, 2, 1], [null, 3, 1]]);
+  });
+
+  it('keeps per-statement results when one insert in a batch fails', async function () {
+    await exec([{ sql: 'CREATE TABLE t (v TEXT UNIQUE)', args: [] }]);
+    var res = await exec([insert('t', 'a'), insert('t', 'b'), insert('t', 'a'), insert('t', 'c')]);
+    var sel = await exec([{ sql: 'SELECT v FROM t ORDER BY v', args: [] }]);
+    res.map(function (r) { return r.error === null; }).should.deep.equal([true, true, false, true]);
+    sel[0].rows.map(function (r) { return r.v; }).should.deep.equal(['a', 'b', 'c']);
+  });
+
+  it('rolls a batch back with an outer ROLLBACK', async function () {
+    await exec([{ sql: 'CREATE TABLE t (v TEXT)', args: [] }]);
+    await exec([{ sql: 'BEGIN;', args: [] }, insert('t', 'x'), insert('t', 'y'), { sql: 'ROLLBACK;', args: [] }]);
+    var sel = await exec([{ sql: 'SELECT COUNT(*) AS n FROM t', args: [] }]);
+    sel[0].rows.should.deep.equal([{ n: 0 }]);
+  });
+});

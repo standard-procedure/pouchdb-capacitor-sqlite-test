@@ -59,6 +59,76 @@ async function runOne(db, sql, rawArgs, readOnly) {
   return result(null, changes.lastId, changes.changes, []);
 }
 
+// --- Insert batching -------------------------------------------------------
+//
+// Every plugin call is a round trip over the native bridge (~0.2 ms), and
+// websql-core issues ~3 statements per document, so bulk writes are
+// bridge-bound. Runs of single-row INSERTs in one exec() batch are sent with
+// executeSet instead: one call per run of same-table inserts, inside a
+// SAVEPOINT.
+//
+// executeSet only reports the total rows changed and the last rowid, so
+// per-statement results are derived: each statement inserted one row
+// (checked: total === count), and rowids within a run on one table are
+// consecutive. That holds because exec() batches run one at a time and the
+// inserts don't supply their own rowid/INTEGER PRIMARY KEY (websql-core's
+// by-sequence insert leaves `seq` to AUTOINCREMENT). If the set fails or the
+// count doesn't match - e.g. the UNIQUE violation websql-core recovers from
+// (pouchdb#1638) - roll back to the savepoint and replay one statement at a
+// time, so results and errors are exactly as without batching.
+//
+// Only plain `INSERT INTO t (cols) VALUES (...)` is batched: not INSERT OR …
+// (rows may be skipped), INSERT … SELECT (several rows), UPDATE or DELETE
+// (websql-core reads their rowsAffected).
+const SINGLE_ROW_INSERT =
+  /^\s*INSERT\s+INTO\s+('[^']+'|"[^"]+"|`[^`]+`|\[[^\]]+\]|[^\s(]+)\s*\([^()]*\)\s*VALUES\s*\([^()]*\)\s*;?\s*$/i;
+const SAVEPOINT = 'capacitor_sqlite_batch';
+
+const insertTable = (sql) => SINGLE_ROW_INSERT.exec(sql)?.[1];
+
+async function runOneSafely(db, sql, args, readOnly) {
+  try {
+    return await runOne(db, sql, args, readOnly);
+  } catch (err) {
+    return result(toError(err));
+  }
+}
+
+async function runInsertBatch(db, batch) {
+  // Consecutive inserts into the same table share one executeSet.
+  const groups = [];
+  for (const q of batch) {
+    const last = groups[groups.length - 1];
+    if (last && last.table === q.table) last.items.push(q);
+    else groups.push({ table: q.table, items: [q] });
+  }
+
+  await db.run(`SAVEPOINT ${SAVEPOINT}`, [], false);
+  let results;
+  try {
+    results = [];
+    for (const { items } of groups) {
+      const { changes } = await db.executeSet(
+        items.map((q) => ({ statement: q.sql, values: escapeArgs(q.args) })),
+        false,
+      );
+      if (changes.changes !== items.length) {
+        throw new Error(`batch changed ${changes.changes} rows, expected ${items.length}`);
+      }
+      const firstId = changes.lastId - items.length + 1;
+      items.forEach((_, i) => results.push(result(null, firstId + i, 1, [])));
+    }
+  } catch {
+    await db.run(`ROLLBACK TO ${SAVEPOINT}`, [], false);
+    results = [];
+    for (const q of batch) {
+      results.push(await runOneSafely(db, q.sql, q.args, false));
+    }
+  }
+  await db.run(`RELEASE ${SAVEPOINT}`, [], false);
+  return results;
+}
+
 export function createDatabaseClass(sqlite) {
   // One plugin connection per database name, opened on first use and shared
   // by every instance (the plugin allows only one connection per name).
@@ -115,11 +185,23 @@ export function createDatabaseClass(sqlite) {
     async _run(queries, readOnly) {
       const db = await connect(this.name);
       const results = [];
-      for (const { sql, args } of queries) {
-        try {
-          results.push(await runOne(db, sql, args, readOnly));
-        } catch (err) {
-          results.push(result(toError(err)));
+      let i = 0;
+      while (i < queries.length) {
+        // Collect a run of batchable inserts starting here.
+        const batch = [];
+        while (!readOnly && i + batch.length < queries.length) {
+          const q = queries[i + batch.length];
+          const table = insertTable(q.sql);
+          if (!table) break;
+          batch.push({ ...q, table });
+        }
+        if (batch.length > 1) {
+          results.push(...await runInsertBatch(db, batch));
+          i += batch.length;
+        } else {
+          const { sql, args } = queries[i];
+          results.push(await runOneSafely(db, sql, args, readOnly));
+          i += 1;
         }
       }
       return results;

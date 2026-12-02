@@ -125,6 +125,107 @@ describe('CapacitorSQLiteDatabase#exec', () => {
     expect(select.rows.map((r) => r.v)).toEqual(sorted);
   });
 
+  describe('batching inserts', () => {
+    // Wraps the plugin connection to count native round trips by method.
+    function countingClass() {
+      const calls = { query: 0, run: 0, executeSet: 0 };
+      const counting = {
+        createConnection: async (...args) => {
+          const conn = await sqlite.createConnection(...args);
+          for (const m of Object.keys(calls)) {
+            const original = conn[m].bind(conn);
+            conn[m] = (...a) => { calls[m] += 1; return original(...a); };
+          }
+          return conn;
+        },
+        sqlite: sqlite.sqlite,
+      };
+      return { Db: createDatabaseClass(counting), calls };
+    }
+
+    const insert = (table, ...args) => ({
+      sql: `INSERT INTO ${table} (v) VALUES (?)`, args,
+    });
+
+    it('sends consecutive single-row INSERTs into one table as one executeSet', async () => {
+      const { Db, calls } = countingClass();
+      const db = new Db(uniqueName());
+      await exec(db, [{ sql: 'CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)', args: [] }]);
+      calls.run = 0;
+
+      const results = await exec(db, ['a', 'b', 'c', 'd', 'e'].map((v) => insert('t', v)));
+
+      expect(calls.executeSet).toBe(1);
+      expect(calls.run + calls.executeSet).toBeLessThanOrEqual(3); // savepoint + set + release
+      expect(results.map((r) => [r.error, r.insertId, r.rowsAffected])).toEqual([
+        [null, 1, 1], [null, 2, 1], [null, 3, 1], [null, 4, 1], [null, 5, 1],
+      ]);
+    });
+
+    it('gives each table its own insertIds when a batch spans tables', async () => {
+      const { Db } = countingClass();
+      const db = new Db(uniqueName());
+      await exec(db, [
+        { sql: 'CREATE TABLE a (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)', args: [] },
+        { sql: 'CREATE TABLE b (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)', args: [] },
+        insert('b', 'seed'),
+      ]);
+
+      const results = await exec(db, [
+        insert('a', 'a1'), insert('a', 'a2'), insert('b', 'b1'), insert('b', 'b2'),
+      ]);
+
+      expect(results.map((r) => r.insertId)).toEqual([1, 2, 2, 3]);
+    });
+
+    it('keeps per-statement results when one insert in a batch fails', async () => {
+      const { Db } = countingClass();
+      const db = new Db(uniqueName());
+      await exec(db, [{ sql: 'CREATE TABLE t (v TEXT UNIQUE)', args: [] }]);
+
+      const results = await exec(db, [
+        insert('t', 'a'), insert('t', 'b'), insert('t', 'a'), insert('t', 'c'),
+      ]);
+      const [select] = await exec(db, [{ sql: 'SELECT v FROM t ORDER BY v', args: [] }]);
+
+      expect(results.map((r) => r.error === null)).toEqual([true, true, false, true]);
+      expect(results[2].error.message).toMatch(/UNIQUE/);
+      expect(select.rows.map((r) => r.v)).toEqual(['a', 'b', 'c']);
+    });
+
+    it('leaves INSERT OR IGNORE, UPDATE and DELETE unbatched', async () => {
+      const { Db, calls } = countingClass();
+      const db = new Db(uniqueName());
+      await exec(db, [{ sql: 'CREATE TABLE t (v TEXT UNIQUE)', args: [] }, insert('t', 'a')]);
+      calls.executeSet = 0;
+
+      const results = await exec(db, [
+        { sql: 'INSERT OR IGNORE INTO t (v) VALUES (?)', args: ['a'] },
+        { sql: 'INSERT OR IGNORE INTO t (v) VALUES (?)', args: ['z'] },
+        { sql: 'UPDATE t SET v = ? WHERE v = ?', args: ['b', 'a'] },
+        { sql: 'UPDATE t SET v = ? WHERE v = ?', args: ['c', 'nope'] },
+        { sql: 'DELETE FROM t WHERE v = ?', args: ['z'] },
+      ]);
+
+      expect(calls.executeSet).toBe(0);
+      expect(results.map((r) => r.rowsAffected)).toEqual([0, 1, 1, 0, 1]);
+    });
+
+    it('runs inside an outer BEGIN/ROLLBACK like any other statement', async () => {
+      const { Db } = countingClass();
+      const db = new Db(uniqueName());
+      await exec(db, [{ sql: 'CREATE TABLE t (v TEXT)', args: [] }]);
+
+      await exec(db, [
+        { sql: 'BEGIN;', args: [] }, insert('t', 'x'), insert('t', 'y'),
+        { sql: 'ROLLBACK;', args: [] },
+      ]);
+      const [select] = await exec(db, [{ sql: 'SELECT COUNT(*) AS n FROM t', args: [] }]);
+
+      expect(select.rows).toEqual([{ n: 0 }]);
+    });
+  });
+
   it('shares one plugin connection between instances with the same name', async () => {
     const name = uniqueName();
     const a = new CapacitorSQLiteDatabase(name);

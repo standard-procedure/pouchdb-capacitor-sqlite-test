@@ -236,14 +236,15 @@ function printBench(r) {
     ['replicateFromCouch', `replicate ${r.docs} from CouchDB`],
   ];
   const names = Object.keys(r.adapters);
-  console.log(`\nPlatform: ${r.platform}; median of ${r.runs} run(s), ms (plugin calls)`);
-  console.log('Scenario'.padEnd(32) + names.map((a) => a.padStart(22)).join(''));
+  console.log(`\nPlatform: ${r.platform}; median of ${r.runs} run(s), ms (plugin calls) [max main-thread lag ms]`);
+  console.log('Scenario'.padEnd(32) + names.map((a) => a.padStart(26)).join(''));
   for (const [key, label] of rows) {
     const cells = names.map((a) => {
       const runs = r.adapters[a].map((x) => x[key]);
       const ms = median(runs.map((x) => x.ms));
       const pc = median(runs.map((x) => x.pluginCalls));
-      return `${ms}${pc ? ` (${pc})` : ''}`.padStart(22);
+      const lag = median(runs.map((x) => x.maxLagMs ?? 0));
+      return `${ms}${pc ? ` (${pc})` : ''} [${lag}]`.padStart(26);
     });
     console.log(label.padEnd(32) + cells.join(''));
   }

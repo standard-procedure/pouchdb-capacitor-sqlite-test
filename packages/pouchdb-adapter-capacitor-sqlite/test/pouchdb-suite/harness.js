@@ -14,6 +14,7 @@ import IndexedDBAdapter from 'pouchdb-adapter-indexeddb';
 
 import '../setup.js'; // registers <jeep-sqlite> and initialises the web store
 import CapacitorSQLiteAdapter, { ADAPTER_NAME } from '../../src/index.js';
+import { createDatabaseClass } from '../../src/CapacitorSQLiteDatabase.js';
 
 // `capacitor_sqlite` is our own suite (../own/); the rest are upstream's.
 const OWN_FILES = ['capacitor_sqlite'];
@@ -79,6 +80,7 @@ async function main() {
   // For our own tests that talk to the plugin directly.
   window.__sqlite = new SQLiteConnection(CapacitorSQLite);
   window.__sqlitePlugin = CapacitorSQLite;
+  window.__createDatabaseClass = createDatabaseClass;
   PouchDB.plugin(IndexedDBAdapter); // `idb` is built into pouchdb-browser
 
   // utils-bundle.js is upstream's tests/integration/utils.js, built by

@@ -41,14 +41,37 @@ for (const method of ['query', 'run']) {
   };
 }
 
+// Main-thread responsiveness: a 16 ms timer runs during each scenario and
+// we record how late it fires. Long JS-thread work (JSON, bridge
+// serialisation) shows up as lag; waiting on native work doesn't.
+function lagMonitor() {
+  const INTERVAL = 16;
+  let last = performance.now();
+  let max = 0;
+  let over50 = 0;
+  const id = setInterval(() => {
+    const now = performance.now();
+    const lag = now - last - INTERVAL;
+    if (lag > max) max = lag;
+    if (lag > 50) over50 += 1;
+    last = now;
+  }, INTERVAL);
+  return () => {
+    clearInterval(id);
+    return { maxLagMs: Math.round(max), stallsOver50ms: over50 };
+  };
+}
+
 async function measure(fn) {
   calls.query = 0;
   calls.run = 0;
+  const stopLag = lagMonitor();
   const start = performance.now();
   const detail = await fn();
   return {
     ms: Math.round(performance.now() - start),
     pluginCalls: calls.query + calls.run,
+    ...stopLag(),
     ...detail,
   };
 }
