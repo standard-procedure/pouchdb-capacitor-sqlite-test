@@ -9,6 +9,10 @@
 // On a booted iOS simulator / Android emulator (native plugin):
 //   npm run test:pouchdb -- --device=ios|android [--target=<device id>]
 //
+// Benchmark instead of the suite (any of the above targets):
+//   npm run test:pouchdb -- --bench [--device=…] [--docs=5000] [--puts=200]
+//                           [--runs=1] [--adapters=capacitor-sqlite,indexeddb,idb]
+//
 // Common: [--verbose] [--timeout=minutes]
 //
 // Env: COUCH_HOST (default http://admin:harness@localhost:5985), the
@@ -104,10 +108,38 @@ const server = await createServer({
 await server.listen();
 
 const query = new URLSearchParams({ couchHost });
-if (args.files) query.set('files', args.files);
-if (args.grep) query.set('grep', args.grep);
-if (args.adapter) query.set('adapter', args.adapter);
-const url = `http://${hostName}:${PORT}/${relative(projectRoot, here)}/index.html?${query}`;
+for (const key of ['files', 'grep', 'adapter', 'docs', 'puts', 'runs', 'adapters']) {
+  if (args[key]) query.set(key, args[key]);
+}
+let pagePath = relative(projectRoot, here);
+if (args.bench) {
+  pagePath = relative(projectRoot, join(here, '../bench'));
+  query.set('source', await seedBenchSource(Number(args.docs ?? 5000)));
+}
+const url = `http://${hostName}:${PORT}/${pagePath}/index.html?${query}`;
+
+// The benchmark replicates from a CouchDB db of N generated docs; create it
+// once and reuse it on later runs.
+async function seedBenchSource(count) {
+  const { makeDoc } = await import('../bench/docs.js');
+  const { origin, username, password } = new URL(couchHost);
+  const auth = { authorization: `Basic ${btoa(`${decodeURIComponent(username)}:${decodeURIComponent(password)}`)}` };
+  const name = `bench-source-${count}`;
+  const info = await fetch(`${origin}/${name}`, { headers: auth });
+  if (info.ok && (await info.json()).doc_count === count) return name;
+  await fetch(`${origin}/${name}`, { method: 'DELETE', headers: auth });
+  await fetch(`${origin}/${name}`, { method: 'PUT', headers: auth });
+  for (let i = 0; i < count; i += 1000) {
+    const docs = Array.from({ length: Math.min(1000, count - i) }, (_, k) => makeDoc(i + k));
+    const res = await fetch(`${origin}/${name}/_bulk_docs`, {
+      method: 'POST', headers: { ...auth, 'content-type': 'application/json' },
+      body: JSON.stringify({ docs }),
+    });
+    if (!res.ok) throw new Error(`seeding ${name} failed: ${res.status}`);
+  }
+  console.log(`Seeded CouchDB ${name} with ${count} docs`);
+  return name;
+}
 const redact = (s) => s.replace(/\/\/[^@/]*@/g, '//***@').replace(/%2F%2F[^%]*%3A[^%]*%40/g, '%2F%2F***%40');
 
 // 3. Run it, in Chromium or on the device.
@@ -146,7 +178,10 @@ if (device) {
     }
   }
   console.log(`Installing on ${device} ${target} with server.url pointing at the harness…`);
-  cap(['copy', device], { CAP_SERVER_URL: url });
+  cap(['copy', device], {
+    CAP_SERVER_URL: url,
+    ...(args.bench && { CAP_LOGGING: 'none' }),
+  });
   cap(['run', device, '--no-sync', '--target', target]);
 
   // Put the app back to its bundled web assets afterwards.
@@ -178,12 +213,40 @@ if (!results) {
   process.exit(1);
 }
 
-const reportName = `report-${device ?? args.adapter ?? 'chromium'}.json`;
+const reportName = `${args.bench ? 'bench' : 'report'}-${device ?? args.adapter ?? 'chromium'}.json`;
 writeFileSync(join(generated, reportName), JSON.stringify(results, null, 2));
 
 if (results.fatal) {
   console.error('Harness failed to start:\n', results.fatal);
   process.exit(2);
+}
+
+if (args.bench) {
+  printBench(results);
+  console.log(`\nFull report: ${relative(projectRoot, join(generated, reportName))}`);
+  process.exit(0);
+}
+
+function printBench(r) {
+  const median = (xs) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)];
+  const rows = [
+    ['bulkInsert', `bulkDocs ${r.docs}`],
+    ['readAll', 'allDocs include_docs'],
+    ['sequentialPuts', `${r.puts} sequential puts`],
+    ['replicateFromCouch', `replicate ${r.docs} from CouchDB`],
+  ];
+  const names = Object.keys(r.adapters);
+  console.log(`\nPlatform: ${r.platform}; median of ${r.runs} run(s), ms (plugin calls)`);
+  console.log('Scenario'.padEnd(32) + names.map((a) => a.padStart(22)).join(''));
+  for (const [key, label] of rows) {
+    const cells = names.map((a) => {
+      const runs = r.adapters[a].map((x) => x[key]);
+      const ms = median(runs.map((x) => x.ms));
+      const pc = median(runs.map((x) => x.pluginCalls));
+      return `${ms}${pc ? ` (${pc})` : ''}`.padStart(22);
+    });
+    console.log(label.padEnd(32) + cells.join(''));
+  }
 }
 
 if (results.localAdapter !== expectedAdapter) {

@@ -19,4 +19,10 @@ if (process.env.CAP_SERVER_URL) {
   config.server = { url: process.env.CAP_SERVER_URL, cleartext: true };
 }
 
+// Benchmark runs turn off Capacitor's per-call logging, which otherwise
+// dominates plugin call timings in debug builds.
+if (process.env.CAP_LOGGING) {
+  config.loggingBehavior = process.env.CAP_LOGGING as CapacitorConfig['loggingBehavior'];
+}
+
 export default config;
