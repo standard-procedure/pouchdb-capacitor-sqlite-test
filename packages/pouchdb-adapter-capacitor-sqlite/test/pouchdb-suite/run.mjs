@@ -10,10 +10,10 @@
 //   npm run test:pouchdb -- --device=ios|android [--target=<device id>]
 //
 // Benchmark instead of the suite (any of the above targets):
-//   npm run test:pouchdb -- --bench [--device=…] [--docs=5000] [--puts=200]
+//   npm run test:pouchdb -- --bench [--device=…] [--docs=5000] [--puts=200] [--batchSizes=100,500]
 //                           [--runs=1] [--adapters=capacitor-sqlite,indexeddb,idb]
 //
-// Common: [--verbose] [--timeout=minutes]
+// Common: [--verbose] [--timeout=minutes] [--stall=minutes without progress, default 10]
 //
 // Env: COUCH_HOST (default http://admin:harness@localhost:5985), the
 // throwaway CouchDB used by remote/replication tests.
@@ -76,6 +76,7 @@ await build({
 //    plus an endpoint the harness page POSTs progress and results to.
 let finish;
 const finished = new Promise((r) => { finish = r; });
+let lastHeard = Date.now();
 const resultsEndpoint = {
   name: 'suite-results',
   configureServer(server) {
@@ -85,6 +86,7 @@ const resultsEndpoint = {
       req.on('end', () => {
         res.end('ok');
         const data = JSON.parse(body);
+        lastHeard = Date.now();
         if (data.progress) {
           const n = data.passes + data.failures;
           console.log(`  ${n} run (${data.failures} failed)… ${data.current ?? ''}`.slice(0, 160));
@@ -108,7 +110,7 @@ const server = await createServer({
 await server.listen();
 
 const query = new URLSearchParams({ couchHost });
-for (const key of ['files', 'grep', 'adapter', 'docs', 'puts', 'runs', 'adapters']) {
+for (const key of ['files', 'grep', 'adapter', 'docs', 'puts', 'runs', 'adapters', 'batchSizes']) {
   if (args[key]) query.set(key, args[key]);
 }
 let pagePath = relative(projectRoot, here);
@@ -144,7 +146,22 @@ const redact = (s) => s.replace(/\/\/[^@/]*@/g, '//***@').replace(/%2F%2F[^%]*%3
 
 // 3. Run it, in Chromium or on the device.
 const started = Date.now();
-const timedOut = new Promise((r) => setTimeout(() => r(null), timeoutMinutes * 60_000));
+// Give up on the overall timeout, or when the page has sent nothing for
+// --stall minutes (e.g. the app never loaded on the device). Pages report
+// progress every 25 tests / every bench run.
+const stallMinutes = Number(args.stall ?? 10);
+let timeoutReason = '';
+lastHeard = Date.now();
+const timedOut = new Promise((r) => {
+  setTimeout(() => { timeoutReason = `Timed out after ${timeoutMinutes} minutes with no final results.`; r(null); },
+    timeoutMinutes * 60_000).unref();
+  setInterval(() => {
+    if (Date.now() - lastHeard > stallMinutes * 60_000) {
+      timeoutReason = `No progress from the page for ${stallMinutes} minutes; giving up.`;
+      r(null);
+    }
+  }, 15_000).unref();
+});
 let cleanup = async () => {};
 
 const cap = (cmd, env = {}) => {
@@ -209,7 +226,7 @@ await cleanup();
 await server.close();
 
 if (!results) {
-  console.error(`Timed out after ${timeoutMinutes} minutes with no final results.`);
+  console.error(timeoutReason);
   process.exit(1);
 }
 
@@ -229,11 +246,14 @@ if (args.bench) {
 
 function printBench(r) {
   const median = (xs) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)];
+  const firstRun = Object.values(r.adapters)[0][0];
   const rows = [
     ['bulkInsert', `bulkDocs ${r.docs}`],
     ['readAll', 'allDocs include_docs'],
     ['sequentialPuts', `${r.puts} sequential puts`],
-    ['replicateFromCouch', `replicate ${r.docs} from CouchDB`],
+    ...Object.keys(firstRun).filter((k) => k.startsWith('replicateFromCouch')).map((k) => [
+      k, `replicate ${r.docs} (batch ${firstRun[k].batchSize ?? 100})`,
+    ]),
   ];
   const names = Object.keys(r.adapters);
   console.log(`\nPlatform: ${r.platform}; median of ${r.runs} run(s), ms (plugin calls) [max main-thread lag ms]`);

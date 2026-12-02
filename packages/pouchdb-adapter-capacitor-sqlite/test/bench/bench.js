@@ -21,6 +21,8 @@ const adapters = (params.get('adapters') ?? 'capacitor-sqlite,indexeddb,idb').sp
 const DOCS = Number(params.get('docs') ?? 5000);
 const PUTS = Number(params.get('puts') ?? 200);
 const RUNS = Number(params.get('runs') ?? 1);
+// Replication is measured once per batch_size (PouchDB's default is 100).
+const BATCH_SIZES = (params.get('batchSizes') ?? '100,500').split(',').map(Number);
 const remoteUrl = `${params.get('couchHost')}/${params.get('source')}`;
 
 const logEl = document.getElementById('log');
@@ -107,13 +109,18 @@ async function scenarios(adapter) {
   log(`  ${PUTS} sequential puts: ${out.sequentialPuts.ms} ms (${out.sequentialPuts.msPerPut} ms/put)`);
   await db.destroy();
 
-  const target = freshDb(adapter);
-  out.replicateFromCouch = await measure(async () => {
-    const res = await PouchDB.replicate(new PouchDB(remoteUrl, { skip_setup: true }), target);
-    return { docsWritten: res.docs_written, ok: res.ok };
-  });
-  log(`  replicate ${out.replicateFromCouch.docsWritten} docs from CouchDB: ${out.replicateFromCouch.ms} ms`);
-  await target.destroy();
+  for (const batchSize of BATCH_SIZES) {
+    const key = batchSize === 100 ? 'replicateFromCouch' : `replicateFromCouch_b${batchSize}`;
+    const target = freshDb(adapter);
+    out[key] = await measure(async () => {
+      const res = await PouchDB.replicate(
+        new PouchDB(remoteUrl, { skip_setup: true }), target, { batch_size: batchSize },
+      );
+      return { docsWritten: res.docs_written, ok: res.ok, batchSize };
+    });
+    log(`  replicate ${out[key].docsWritten} docs from CouchDB, batch_size ${batchSize}: ${out[key].ms} ms`);
+    await target.destroy();
+  }
 
   return out;
 }
