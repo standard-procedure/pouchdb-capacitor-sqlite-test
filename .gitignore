@@ -22,3 +22,6 @@ coverage/
 
 # Playwright MCP screenshots/logs
 .playwright-mcp/
+
+# Copied from node_modules at build time (see vite.config.ts)
+src/public/assets/sql-wasm.wasm
