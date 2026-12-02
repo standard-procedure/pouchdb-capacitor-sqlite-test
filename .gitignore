@@ -28,3 +28,6 @@ src/public/assets/sql-wasm.wasm
 
 # Vitest browser-mode failure screenshots
 .vitest/
+
+# PouchDB suite harness build output and reports
+packages/pouchdb-adapter-capacitor-sqlite/test/pouchdb-suite/.generated/
