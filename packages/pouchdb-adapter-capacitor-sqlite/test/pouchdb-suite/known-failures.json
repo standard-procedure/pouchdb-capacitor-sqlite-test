@@ -1,9 +1,0 @@
-{
-  "_comment": "Upstream tests (copied from PouchDB master) that fail on PouchDB 9.0.0 with every adapter, including the built-in idb and indexeddb. Matched by test title suffix (without the adapter-specific suite prefix).",
-  "failures": [
-    {
-      "title": "Changes accepts \"_design\" as filter property",
-      "reason": "filter: '_design' was added to pouchdb-changes-filter on master after 9.0.0. Fails identically on idb and indexeddb."
-    }
-  ]
-}

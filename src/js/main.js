@@ -6,7 +6,7 @@ import PouchDB from 'pouchdb-browser';
 import {
   ADAPTER_NAME,
   capacitorSQLiteAdapter,
-} from '../../packages/pouchdb-adapter-capacitor-sqlite/src/index.js';
+} from '@standard-procedure/pouchdb-adapter-capacitor-sqlite';
 import { initSQLite, sqlite } from './sqlite.js';
 
 import '@ionic/core/css/ionic.bundle.css';
